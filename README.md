@@ -89,7 +89,7 @@ Only successful runs on `main` publish to Docker Hub:
 - `mayberry4477/yurefyi-agent:latest`
 - `mayberry4477/yurefyi-agent:<full commit SHA>`
 
-Publishing requires repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, with write access to that Docker Hub namespace. Pull requests never log in or publish. Actions are pinned to commit SHAs, token permissions are read-only, and builds use `no-cache: true`.
+Publishing requires repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, with write access to that Docker Hub namespace. If either secret is missing, publishing is skipped while quality checks and the container smoke test still run. Pull requests never log in or publish. Actions are pinned to commit SHAs, token permissions are read-only, and builds use `no-cache: true`.
 
 Compose references the published image instead of a local build. For an unpublished local change, run `docker build -t mayberry4477/yurefyi-agent:dev .` and set the private Compose file's `image` to `mayberry4477/yurefyi-agent:dev` (or use `SHAKING_POSTER_IMAGE` with the default Compose file). Do not pull when using that local image.
 

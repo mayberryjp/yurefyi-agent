@@ -83,14 +83,27 @@ jobs:
         run: |
           docker logs yurefyi-agent-ci || true
           docker rm --force yurefyi-agent-ci || true
-      - name: Log in to Docker Hub
+      - name: Check Docker Hub credentials
+        id: dockerhub
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          if [[ -n "$DOCKERHUB_USERNAME" && -n "$DOCKERHUB_TOKEN" ]]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::Docker Hub secrets are not configured; image publishing will be skipped."
+          fi
+      - name: Log in to Docker Hub
+        if: steps.dockerhub.outputs.configured == 'true'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
       - name: Build and push image
-        if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+        if: steps.dockerhub.outputs.configured == 'true'
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
         with:
           context: .
