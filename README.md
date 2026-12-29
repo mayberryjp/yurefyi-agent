@@ -86,12 +86,12 @@ The single `.github/workflows/docker-publish.yml` runs these checks and validate
 
 Only successful runs on `main` publish to Docker Hub:
 
-- `mayberry4477/shaking_agent:latest`
-- `mayberry4477/shaking_agent:<full commit SHA>`
+- `mayberry4477/yurefyi-agent:latest`
+- `mayberry4477/yurefyi-agent:<full commit SHA>`
 
 Publishing requires repository secrets `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN`, with write access to that Docker Hub namespace. Pull requests never log in or publish. Actions are pinned to commit SHAs, token permissions are read-only, and builds use `no-cache: true`.
 
-Compose references the published image instead of a local build. For an unpublished local change, run `docker build -t mayberry4477/shaking_agent:dev .` and set the private Compose file's `image` to `mayberry4477/shaking_agent:dev` (or use `SHAKING_POSTER_IMAGE` with the default Compose file). Do not pull when using that local image.
+Compose references the published image instead of a local build. For an unpublished local change, run `docker build -t mayberry4477/yurefyi-agent:dev .` and set the private Compose file's `image` to `mayberry4477/yurefyi-agent:dev` (or use `SHAKING_POSTER_IMAGE` with the default Compose file). Do not pull when using that local image.
 
 `GET /health` reports that the HTTP process is alive; `GET /ready` checks the queue database and returns 503 when it is unavailable. Readiness intentionally does not call X or Yure or verify the worker's progress; it incurs no downstream API charges. There is no container healthcheck; the deployment platform should probe these endpoints.
 

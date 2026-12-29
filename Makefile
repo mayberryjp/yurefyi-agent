@@ -16,7 +16,7 @@ test:
 	python -m pytest --cov --cov-fail-under=80
 
 docker-build:
-	docker build -t mayberry4477/shaking_agent:dev .
+	docker build -t mayberry4477/yurefyi-agent:dev .
 
 docker-run:
 	docker compose up -d

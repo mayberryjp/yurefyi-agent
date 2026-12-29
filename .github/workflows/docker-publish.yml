@@ -11,7 +11,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: shaking-agent-docker-publish-${{ github.ref }}
+  group: yurefyi-agent-docker-publish-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
@@ -64,25 +64,25 @@ jobs:
           load: true
           push: false
           no-cache: true
-          tags: shaking-agent:ci
+          tags: yurefyi-agent:ci
       - name: Smoke test container
         run: |
-          docker run --detach --name shaking-agent-ci \
+          docker run --detach --name yurefyi-agent-ci \
             --publish 127.0.0.1:8081:8081 \
-            --env POST_ENABLED=false shaking-agent:ci
+            --env POST_ENABLED=false yurefyi-agent:ci
           for attempt in $(seq 1 30); do
             if curl --fail --silent http://127.0.0.1:8081/health; then break; fi
             sleep 2
           done
           curl --fail http://127.0.0.1:8081/health
           curl --fail http://127.0.0.1:8081/ready
-          docker exec shaking-agent-ci python -c \
+          docker exec yurefyi-agent-ci python -c \
             "import os; from pathlib import Path; from playwright.sync_api import sync_playwright; assert os.geteuid() != 0; Path('/data/smoke.txt').write_text('ok'); p = sync_playwright().start(); browser = p.chromium.launch(); browser.close(); p.stop()"
       - name: Container logs and cleanup
         if: always()
         run: |
-          docker logs shaking-agent-ci || true
-          docker rm --force shaking-agent-ci || true
+          docker logs yurefyi-agent-ci || true
+          docker rm --force yurefyi-agent-ci || true
       - name: Log in to Docker Hub
         if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
         uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
@@ -98,5 +98,5 @@ jobs:
           push: true
           no-cache: true
           tags: |
-            mayberry4477/shaking_agent:latest
-            mayberry4477/shaking_agent:${{ github.sha }}
+            mayberry4477/yurefyi-agent:latest
+            mayberry4477/yurefyi-agent:${{ github.sha }}

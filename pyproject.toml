@@ -3,7 +3,7 @@ requires = ["setuptools>=69", "wheel"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "shaking-agent"
+name = "yurefyi-agent"
 version = "0.1.0"
 description = "Earthquake report receiver and Yure GIF publisher for X"
 readme = "README.md"

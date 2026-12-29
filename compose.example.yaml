@@ -1,6 +1,6 @@
 services:
   shaking-poster:
-    image: mayberry4477/shaking_agent:latest
+    image: mayberry4477/yurefyi-agent:latest
     restart: unless-stopped
     logging:
       driver: json-file
