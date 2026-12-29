@@ -222,34 +222,61 @@ def process_reply(store: Store, reply: dict[str, Any], client: XClient) -> None:
         store.uncertain_reply(reply["job_id"], error)
 
 
-def worker(store: Store, base: str, data_dir: Path, client: XClient | None) -> None:
+class Health:
+    """In-memory failures outside job processing, reported by GET /status."""
+
+    # Longer than any healthy job, including five minutes of X media processing.
+    STALL_SECONDS = 600
+
+    def __init__(self) -> None:
+        self.reception_error: str | None = None
+        self.worker_error: str | None = None
+        self.worker_thread: threading.Thread | None = None
+        self.worker_beat = time.monotonic()
+
+    def error(self) -> str | None:
+        if self.worker_thread is not None:
+            if not self.worker_thread.is_alive():
+                return "stage=worker reason=worker_stopped"
+            if time.monotonic() - self.worker_beat > self.STALL_SECONDS:
+                return "stage=worker reason=worker_stalled"
+        return self.worker_error or self.reception_error
+
+
+def worker(store: Store, base: str, data_dir: Path, client: XClient | None, health: Health) -> None:
+    recovery_needed = False
     while True:
+        health.worker_beat = time.monotonic()
         try:
+            if recovery_needed:
+                store.recover()
+                recovery_needed = False
             reply = store.claim_reply() if client is not None else None
             if reply and client is not None:
                 process_reply(store, reply, client)
-                continue
-            job = store.claim()
-            if job:
-                process_job(store, job, base, data_dir, client)
             else:
-                time.sleep(2)
+                job = store.claim()
+                if job:
+                    process_job(store, job, base, data_dir, client)
+                else:
+                    time.sleep(2)
+            health.worker_error = None
         except Exception as exc:
-            log.error("worker_failed retry_seconds=2 %s", describe_error(exc))
+            error = describe_error(exc)
+            log.error("worker_failed retry_seconds=2 %s", error)
+            health.worker_error = f"stage=worker {error}"
+            recovery_needed = True
             time.sleep(2)
-            try:
-                store.recover()
-            except Exception as recovery_error:
-                log.error("queue_recovery_failed %s", describe_error(recovery_error))
 
 
-def posting_status(client: XClient | None) -> dict[str, str | None]:
+def posting_status(client: XClient | None, problem: str | None) -> dict[str, str | None]:
     if client is None:
-        return {"posting": "disabled", "last_error": None, "last_post_at": None}
+        return {"posting": "disabled", "last_error": problem, "last_post_at": None}
+    error = client.last_error or problem
     posted = client.last_post_at
     return {
-        "posting": "failing" if client.last_error else "ok",
-        "last_error": client.last_error,
+        "posting": "failing" if error else "ok",
+        "last_error": error,
         "last_post_at": (
             datetime.fromtimestamp(posted, UTC).isoformat(timespec="seconds")
             if posted is not None
@@ -258,7 +285,11 @@ def posting_status(client: XClient | None) -> dict[str, str | None]:
     }
 
 
-def make_handler(store: Store, client: XClient | None = None) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    store: Store, client: XClient | None = None, health: Health | None = None
+) -> type[BaseHTTPRequestHandler]:
+    monitor = health or Health()
+
     class Handler(BaseHTTPRequestHandler):
         def setup(self) -> None:
             super().setup()
@@ -297,11 +328,12 @@ def make_handler(store: Store, client: XClient | None = None) -> type[BaseHTTPRe
             if self.path == "/status":
                 try:
                     counts = store.state_counts()
+                    queue_error = monitor.error() or store.unresolved_error()
                 except sqlite3.Error as exc:
                     log.error("status_failed %s", describe_error(exc))
                     self.respond(503, "Queue database unavailable")
                     return
-                status = posting_status(client)
+                status = posting_status(client, queue_error)
                 self.respond(200 if status["posting"] == "ok" else 503, {**status, **counts})
                 return
             self.respond(404, "Unknown endpoint")
@@ -324,13 +356,19 @@ def make_handler(store: Store, client: XClient | None = None) -> type[BaseHTTPRe
                 report = json.loads(body)
                 added = store.enqueue(report)
             except (ValueError, UnicodeDecodeError, OSError) as exc:
-                log.warning("report_rejected %s", describe_error(exc))
+                error = describe_error(exc)
+                log.warning("report_rejected %s", error)
+                monitor.reception_error = f"stage=reception {error}"
                 self.respond(400, "Invalid earthquake report")
                 return
             except Exception as exc:
-                log.error("report_persist_failed %s", describe_error(exc))
+                error = describe_error(exc)
+                log.error("report_persist_failed %s", error)
+                monitor.reception_error = f"stage=persist {error}"
                 self.respond(500, "Could not persist report")
                 return
+            if added:
+                monitor.reception_error = None
             self.respond(200, "Report queued" if added else "Duplicate report")
 
         def log_request(self, code: int | str = "-", size: int | str = "-") -> None:
@@ -419,8 +457,12 @@ def main() -> None:
         )
     port = int(os.getenv("PORT", "8081"))
     # Container peers require this bind; Compose publishes only to host loopback.
-    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(store, client))  # nosec B104
-    threading.Thread(target=worker, args=(store, base, data_dir, client), daemon=True).start()
+    health = Health()
+    server = ThreadingHTTPServer(("0.0.0.0", port), make_handler(store, client, health))  # nosec B104
+    health.worker_thread = threading.Thread(
+        target=worker, args=(store, base, data_dir, client, health), daemon=True
+    )
+    health.worker_thread.start()
     log.warning("Receiver has no authentication; expose it only on a trusted private network")
     log.info(
         "Listening on port %s; posting %s", port, "enabled" if client else "disabled (preview mode)"

@@ -12,11 +12,13 @@ import requests
 from PIL import Image
 
 from shaking_poster.__main__ import (
+    Health,
     make_handler,
     post_text,
     process_job,
     process_reply,
     reply_text,
+    worker,
 )
 from shaking_poster.report import report_signature, validate_report, verify_snapshot
 from shaking_poster.store import Store
@@ -292,6 +294,106 @@ def test_status_reports_failing_posting_until_a_post_succeeds(tmp_path, report, 
         server.shutdown()
         thread.join()
         server.server_close()
+
+
+def test_status_reports_capture_failure_until_the_job_recovers(tmp_path, report):
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, client))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/status"
+        error = "stage=capture error_type=TimeoutError"
+        for job_state in ("pending", "uncertain"):
+            store.set_state(job["id"], job_state, error)
+            failing = requests.get(url, timeout=5)
+            assert failing.status_code == 503
+            assert failing.json()["posting"] == "failing"
+            assert failing.json()["last_error"] == error
+        store.set_state(job["id"], "done")
+        assert requests.get(url, timeout=5).json()["posting"] == "ok"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_status_flags_rejected_and_unsaved_reports(tmp_path, report, monkeypatch):
+    store = Store(tmp_path / "jobs.db")
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    server = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(store, client))
+    thread = threading.Thread(target=server.serve_forever)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_port}"
+
+        def status():
+            return requests.get(base + "/status", timeout=5).json()
+
+        def send(body):
+            return requests.post(base + "/earthquakes", json=body, timeout=5).status_code
+
+        assert send({"items": []}) == 400
+        assert status()["posting"] == "failing"
+        assert status()["last_error"].startswith("stage=reception")
+        assert send(report) == 200
+        assert status()["posting"] == "ok"
+
+        def full_disk(_):
+            raise sqlite3.OperationalError("private database failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(store, "enqueue", full_disk)
+            assert send(report) == 500
+        assert send(report) == 200  # A duplicate writes nothing, so the failure remains.
+        assert status()["last_error"].startswith("stage=persist error_type=OperationalError")
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def test_worker_failure_is_flagged_until_recovery_succeeds(tmp_path, monkeypatch):
+    class Stop(BaseException):
+        pass
+
+    store = Store(tmp_path / "jobs.db")
+    health = Health()
+    seen = []
+    recoveries = iter([sqlite3.OperationalError(), None])
+
+    def recover():
+        seen.append(health.error())
+        if error := next(recoveries):
+            raise error
+
+    claims = iter([sqlite3.OperationalError(), None, Stop()])
+
+    def claim():
+        if error := next(claims):
+            raise error
+
+    monkeypatch.setattr(store, "recover", recover)
+    monkeypatch.setattr(store, "claim", claim)
+    monkeypatch.setattr("shaking_poster.__main__.time.sleep", lambda _: None)
+    with pytest.raises(Stop):
+        worker(store, "https://yure.fyi", tmp_path, None, health)
+    assert len(seen) == 2
+    assert all(error.startswith("stage=worker error_type=OperationalError") for error in seen)
+    assert health.error() is None
+
+
+def test_status_flags_stopped_and_stalled_worker():
+    health = Health()
+    health.worker_thread = threading.current_thread()
+    assert health.error() is None
+    health.worker_beat -= Health.STALL_SECONDS + 1
+    assert health.error() == "stage=worker reason=worker_stalled"
+    health.worker_thread = threading.Thread(target=lambda: None)
+    assert health.error() == "stage=worker reason=worker_stopped"
 
 
 def test_status_reports_disabled_posting(tmp_path):

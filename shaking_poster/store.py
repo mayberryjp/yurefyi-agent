@@ -85,6 +85,17 @@ class Store:
                 "replies": dict(db.execute("SELECT state, COUNT(*) FROM replies GROUP BY state")),
             }
 
+    def unresolved_error(self) -> str | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT error FROM jobs WHERE error IS NOT NULL "
+                "AND state IN ('pending','processing','posting','uncertain') "
+                "ORDER BY next_attempt DESC LIMIT 1"
+            ).fetchone()
+            if row is None:
+                row = db.execute("SELECT error FROM replies WHERE state='uncertain'").fetchone()
+            return row["error"] if row else None
+
     def enqueue(self, report: dict[str, Any]) -> bool:
         eid = validate_report(report)
         signature = report_signature(report)
