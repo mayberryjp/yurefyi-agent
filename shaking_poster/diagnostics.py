@@ -4,9 +4,6 @@ import requests
 
 SAFE_REASONS = {
     "Yure selected a different event": "yure_wrong_event",
-    "Yure has not caught up with this report": "yure_report_stale",
-    "Yure magnitude has not caught up with this report": "yure_magnitude_stale",
-    "Yure event time does not match the report": "yure_time_mismatch",
     "Yure must provide live receiver data with approximate intensity labels": "yure_snapshot_invalid",
     "Yure event snapshot is missing": "yure_snapshot_missing",
     "Yure event changed during capture": "yure_event_changed",

@@ -103,7 +103,7 @@ Scope adaptations: this app retains its existing package layout, standard-librar
 
 Every materially changed report queues work. Duplicate deliveries are ignored; pending updates for the same event are coalesced, and identical Yure snapshots are not posted again. The GIF and text use the same verified Yure snapshot; the GIF contains the map without a separate summary panel or prefecture/intensity list. Source data discards the lower/upper suffix for JMA 5 and 6, so the post notes that those levels are approximate. This is not an early-warning or safety service.
 
-Yure can lag the sender. A mismatch, a missing event page, media-upload failure, or rendering failure is logged and retried every minute. A later report may supersede a pending one, so this is not an archive of every revision.
+Yure can lag the sender. Reports are matched to Yure by event ID only, and posts use Yure's data. An invalid snapshot, a missing event page, media-upload failure, or rendering failure is logged and retried every minute. A later report may supersede a pending one, so this is not an archive of every revision.
 
 X post creation cannot be made exactly-once: a network timeout or crash may happen after X accepted the post. Such a job becomes `uncertain`, and further posts for that event are blocked. Check the X account before deciding. Job IDs and errors appear in logs; inspect states with `docker compose -f compose.local.yaml exec shaking-poster python -c "import sqlite3; print(*sqlite3.connect('/data/jobs.sqlite3').execute('select id,eid,state,error,post_id from jobs order by id'), sep='\\n')"`.
 

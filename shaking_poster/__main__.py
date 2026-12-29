@@ -117,8 +117,7 @@ def process_job(
     stage = "capture"
     log.info("job_started event_id=%s job_id=%s stage=%s", job["eid"], job["id"], stage)
     try:
-        report = json.loads(job["report"])
-        gif, event, observed = render(base, job["eid"], report)
+        gif, event, observed = render(base, job["eid"])
         log.info(
             "capture_completed event_id=%s job_id=%s duration_ms=%d gif_bytes=%d prefectures=%d",
             job["eid"],
@@ -166,6 +165,9 @@ def process_job(
             )
             return
     except Exception as exc:
+        if store.superseded(job):
+            log.info("job_superseded event_id=%s job_id=%s", job["eid"], job["id"])
+            return
         error = describe_error(exc)
         log.error(
             "job_retry event_id=%s job_id=%s stage=%s retry_seconds=60 %s",

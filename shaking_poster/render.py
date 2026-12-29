@@ -35,9 +35,7 @@ def create_gif(frames: list[Image.Image]) -> bytes:
     return data
 
 
-def render(
-    base: str, eid: str, report: dict[str, Any]
-) -> tuple[bytes, dict[str, Any], dict[str, int]]:
+def render(base: str, eid: str) -> tuple[bytes, dict[str, Any], dict[str, int]]:
     url = event_url(base, eid)
     with sync_playwright() as playwright:
         browser = playwright.chromium.launch(headless=True)
@@ -71,12 +69,14 @@ def render(
             if raw is None:
                 raise ValueError("Yure event snapshot is missing")
             snapshot = json.loads(raw)
-            event, observed = verify_snapshot(snapshot, report, eid)
+            event, observed = verify_snapshot(snapshot, eid)
             if stage.locator("path.prefecture.shaking").count() != len(observed):
                 raise ValueError("Yure map does not show the snapshot's observed prefectures")
             log.info("capture_verified_map event_id=%s prefectures=%d", eid, len(observed))
+            # Hide overlays, but keep the SVG's wrappers: visibility is inherited.
             page.add_style_tag(
-                content=".map-stage > :not(svg), .cookie-banner { visibility: hidden !important; }"
+                content="body *:not(:has(path.prefecture)):not(svg:has(path.prefecture) *) "
+                "{ visibility: hidden !important; }"
             )
             map_svg = stage.locator("svg").filter(has=page.locator("path.prefecture")).first
             frames = []

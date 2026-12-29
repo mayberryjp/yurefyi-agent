@@ -68,34 +68,20 @@ def state(store, job_id):
         return dict(db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone())
 
 
-def test_validate_and_snapshot_reject_wrong_event_or_stale_data(report, snapshot):
+def test_validate_and_snapshot_reject_wrong_event_or_invalid_data(report, snapshot):
     eid = validate_report(report)
-    assert verify_snapshot(snapshot, report, eid)[1] == {"Niigata": 1}
+    assert verify_snapshot(snapshot, eid)[1] == {"Niigata": 1}
     for update in ({"demo": True}, {"intensity_ambiguous": False}):
         with pytest.raises(ValueError):
-            verify_snapshot({**snapshot, **update}, report, eid)
-    for key, value in (
-        ("id", "20261226164429"),
-        ("magnitude", 4.0),
-        ("observations", [{"prefecture": "新潟県", "intensity": 2}]),
-    ):
-        wrong = copy.deepcopy(snapshot)
-        wrong["event"][key] = value
-        with pytest.raises(ValueError):
-            verify_snapshot(wrong, report, eid)
+            verify_snapshot({**snapshot, **update}, eid)
+    wrong = copy.deepcopy(snapshot)
+    wrong["event"]["id"] = "20261226164429"
+    with pytest.raises(ValueError):
+        verify_snapshot(wrong, eid)
     invalid = copy.deepcopy(report)
     invalid["items"][0]["prefecture_name"] = []
     with pytest.raises(ValueError):
         validate_report(invalid)
-
-
-def test_ambiguous_intensity_uses_receiver_rank(report, snapshot):
-    report["items"][0]["prefecture_maxi"] = 6
-    snapshot["event"]["observations"][0]["intensity"] = 7
-    assert verify_snapshot(snapshot, report, report["items"][0]["jma_eid"])[1] == {"Niigata": 7}
-    report["items"][0]["prefecture_maxi"] = 0
-    snapshot["event"]["observations"] = []
-    assert verify_snapshot(snapshot, report, report["items"][0]["jma_eid"])[1] == {}
 
 
 def test_queue_dedup_coalescing_and_crash_recovery(tmp_path, report):
@@ -189,7 +175,7 @@ def test_retry_logs_stage_and_sanitizes_error_and_persisted_state(
     assert "http_status=429" in result["error"]
 
 
-def test_retry_logs_safe_reason_for_stale_yure_data(tmp_path, report, monkeypatch, caplog):
+def test_failed_job_is_not_retried_after_a_newer_report(tmp_path, report, monkeypatch):
     from shaking_poster import render
 
     store = Store(tmp_path / "jobs.db")
@@ -197,12 +183,31 @@ def test_retry_logs_safe_reason_for_stale_yure_data(tmp_path, report, monkeypatc
     job = store.claim()
 
     def fail(*args):
-        raise ValueError("Yure has not caught up with this report")
+        newer = copy.deepcopy(report)
+        newer["items"][0]["jma_mag"] = "9.9"
+        store.enqueue(newer)
+        raise ValueError("Yure map did not animate during capture")
 
     monkeypatch.setattr(render, "render", fail)
     process_job(store, job, "https://yure.fyi", tmp_path, None)
-    assert "reason=yure_report_stale" in caplog.text
-    assert "reason=yure_report_stale" in state(store, job["id"])["error"]
+    assert state(store, job["id"])["state"] == "superseded"
+    assert store.claim()["id"] != job["id"]
+
+
+def test_retry_logs_safe_reason_for_yure_failure(tmp_path, report, monkeypatch, caplog):
+    from shaking_poster import render
+
+    store = Store(tmp_path / "jobs.db")
+    store.enqueue(report)
+    job = store.claim()
+
+    def fail(*args):
+        raise ValueError("Yure map did not animate during capture")
+
+    monkeypatch.setattr(render, "render", fail)
+    process_job(store, job, "https://yure.fyi", tmp_path, None)
+    assert "reason=yure_map_not_animated" in caplog.text
+    assert "reason=yure_map_not_animated" in state(store, job["id"])["error"]
 
 
 def test_recovery_logs_interrupted_and_existing_uncertain_work(tmp_path, report, caplog):
@@ -767,8 +772,8 @@ def test_capture_real_animated_page(tmp_path, report, snapshot):
     .map-zoom, .cookie-banner {{ position: fixed; inset: 0; background: magenta; z-index: 9999 }}
     @keyframes shake {{ from {{ transform: translateX(0px) }} to {{ transform: translateX(15px) }} }}
     </style><div class='map-stage is-previewing' data-event-id='{snapshot["event"]["id"]}'
-      data-event-snapshot='{snapshot_json}'><svg>{paths}</svg>
-      <div class='map-zoom'>Map controls</div></div>
+      data-event-snapshot='{snapshot_json}'><div class='map-viewport'><svg>{paths}</svg>
+      <div class='map-zoom'>Map controls</div></div></div>
       <div class='cookie-banner'>Analytics cookies</div>""".encode()
 
     class Handler(BaseHTTPRequestHandler):

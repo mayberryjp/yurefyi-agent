@@ -6,7 +6,7 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import quote
 
-# These are the names and intensity ranks used by japan_shaking's receiver API.
+# These are the names used by japan_shaking's receiver API.
 PREFECTURES = dict(
     zip(
         "北海道 青森県 岩手県 宮城県 秋田県 山形県 福島県 茨城県 栃木県 群馬県 埼玉県 千葉県 東京都 神奈川県 新潟県 富山県 石川県 福井県 山梨県 長野県 岐阜県 静岡県 愛知県 三重県 滋賀県 京都府 大阪府 兵庫県 奈良県 和歌山県 鳥取県 島根県 岡山県 広島県 山口県 徳島県 香川県 愛媛県 高知県 福岡県 佐賀県 長崎県 熊本県 大分県 宮崎県 鹿児島県 沖縄県".split(),
@@ -15,7 +15,6 @@ PREFECTURES = dict(
     )
 )
 NAMES = set(PREFECTURES.values())
-RANK = {1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 7, 7: 9}
 LABELS = {1: "1", 2: "2", 3: "3", 4: "4", 5: "5", 7: "6", 9: "7"}
 
 
@@ -79,9 +78,7 @@ def report_signature(report: dict[str, Any]) -> str:
     )
 
 
-def verify_snapshot(
-    snapshot: object, report: dict[str, Any], eid: str
-) -> tuple[dict[str, Any], dict[str, int]]:
+def verify_snapshot(snapshot: object, eid: str) -> tuple[dict[str, Any], dict[str, int]]:
     if (
         not isinstance(snapshot, dict)
         or snapshot.get("demo") is not False
@@ -108,10 +105,6 @@ def verify_snapshot(
         if name in observed:
             raise ValueError("Duplicate Yure observation")
         observed[name] = item["intensity"]
-    for item in report["items"]:
-        intensity = item.get("prefecture_maxi")
-        if intensity is not None and observed.get(item["prefecture_name"]) != RANK.get(intensity):
-            raise ValueError("Yure has not caught up with this report")
     occurred = event.get("occurred_at")
     if not isinstance(occurred, str):
         raise ValueError("Yure event time is missing")
@@ -126,20 +119,6 @@ def verify_snapshot(
     for key in ("location", "location_ja"):
         if event.get(key) is not None and not isinstance(event[key], str):
             raise ValueError("Invalid Yure location")
-    for item in report["items"]:
-        reported_time = item.get("jma_at")
-        if reported_time:
-            report_date = datetime.fromisoformat(reported_time.replace("Z", "+00:00"))
-            if report_date.tzinfo is None or report_date != date:
-                raise ValueError("Yure event time does not match the report")
-        magnitude = item.get("jma_mag")
-        if magnitude not in (None, ""):
-            try:
-                parsed_magnitude = float(magnitude)
-            except (TypeError, ValueError):
-                continue
-            if parsed_magnitude != event.get("magnitude"):
-                raise ValueError("Yure magnitude has not caught up with this report")
     return event, observed
 
 
