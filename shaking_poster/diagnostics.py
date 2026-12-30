@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import requests
@@ -12,6 +13,30 @@ SAFE_REASONS = {
     "X tokens lack required posting, media or offline scopes; reauthorize": "x_scopes_missing",
     "X token refresh needs manual recovery; reauthorize and replace the token file": "x_reauthorization_required",
 }
+
+
+def quote_redacted(value: object, secrets: tuple[object, ...]) -> str:
+    """Quote a remote error value on one line, with credentials removed."""
+    text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, default=str)
+    for secret in secrets:
+        if isinstance(secret, str) and secret:
+            text = text.replace(secret, "[redacted]")
+    return json.dumps(" ".join(text.split())[:300])
+
+
+def describe_response(response: requests.Response, secrets: tuple[object, ...]) -> str:
+    """Return only X's documented error fields, never the rest of the body."""
+    try:
+        body = response.json()
+    except ValueError:
+        return ""
+    if not isinstance(body, dict):
+        return ""
+    return " ".join(
+        f"x_{key}={quote_redacted(body[key], secrets)}"
+        for key in ("error", "error_description", "title", "detail", "errors")
+        if key in body
+    )
 
 
 def describe_error(exc: Exception) -> str:

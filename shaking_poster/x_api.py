@@ -10,9 +10,11 @@ from urllib.parse import quote
 
 import requests
 
-from .diagnostics import describe_error
+from .diagnostics import describe_error, describe_response, quote_redacted
 
 log = logging.getLogger("shaking_poster")
+
+LOCKED = "X token refresh needs manual recovery; reauthorize and replace the token file"
 
 
 def save_tokens(path: str | Path, tokens: dict[str, Any]) -> None:
@@ -69,6 +71,7 @@ def oauth_tokens(
         "access_token": result["access_token"],
         "refresh_token": refresh_token,
         "expires_at": time.time() + result["expires_in"],
+        "issued_at": time.time(),
         "refresh_pending": False,
     }
 
@@ -99,14 +102,43 @@ class XClient:
             "expires_at": 0,
             "refresh_pending": False,
         }
+        source = "environment"
         if self.token_path.exists():
             self._reload_tokens()
+            source = "file"
         elif not access_token or not refresh_token:
             raise ValueError("Authorize first or supply X_ACCESS_TOKEN and X_REFRESH_TOKEN")
-        if self.tokens["refresh_pending"]:
-            raise RuntimeError(
-                "X token refresh was interrupted; reauthorize and replace the token file"
+        log.info(
+            "x_client_ready token_source=%s client_secret_set=%s refresh_state=%s %s",
+            source,
+            bool(client_secret),
+            self._refresh_state(),
+            self._token_details(),
+        )
+        # Stay running so reports are still queued and /status shows the problem.
+        if self._refresh_state() == "rejected":
+            self.last_error = "stage=startup reason=x_reauthorization_required"
+            log.error(
+                "x_token_locked action=reauthorize cause=[%s]", self.tokens.get("refresh_error")
             )
+
+    def _refresh_state(self) -> str:
+        if not self.tokens["refresh_pending"]:
+            return "ok"
+        # Without a recorded rejection the outcome is unknown, so X gets to decide on a retry.
+        return "rejected" if self.tokens.get("refresh_error") else "unfinished"
+
+    def _token_details(self) -> str:
+        now = time.time()
+        expires_at = self.tokens["expires_at"]
+        details = f"access_expires_in_s={int(expires_at - now) if expires_at else 'unknown'}"
+        issued_at = self.tokens.get("issued_at")
+        if isinstance(issued_at, (int, float)):
+            details += f" token_age_s={int(now - issued_at)}"
+        return details
+
+    def _secrets(self) -> tuple[object, ...]:
+        return (self.client_secret, self.tokens["access_token"], self.tokens["refresh_token"])
 
     def _reload_tokens(self) -> None:
         tokens = json.loads(self.token_path.read_text(encoding="utf-8"))
@@ -129,20 +161,50 @@ class XClient:
     def _save_tokens(self, tokens: dict[str, Any]) -> None:
         save_tokens(self.token_path, tokens)
 
-    def _refresh(self) -> None:
-        if self.tokens["refresh_pending"]:
-            raise RuntimeError(
-                "X token refresh needs manual recovery; reauthorize and replace the token file"
+    def _check_locked(self) -> None:
+        if self._refresh_state() == "rejected":
+            log.error(
+                "x_token_locked action=reauthorize cause=[%s]", self.tokens.get("refresh_error")
             )
-        log.info("x_token_refresh_started")
-        try:
-            self._refresh_tokens()
-        except Exception as exc:
-            log.error("x_token_refresh_failed action=check_refresh_state %s", describe_error(exc))
-            raise
-        log.info("x_token_refresh_completed")
+            raise RuntimeError(LOCKED)
 
-    def _refresh_tokens(self) -> None:
+    def _refresh(self) -> None:
+        self._check_locked()
+        log.info("x_token_refresh_started %s", self._token_details())
+        response = None
+        try:
+            response = self._request_refresh()
+            response.raise_for_status()
+            if response.status_code != 200:
+                raise ValueError("X token endpoint returned an unexpected status")
+            tokens = oauth_tokens(response.json(), self.client_id, self.tokens["refresh_token"])
+            self._save_tokens(tokens)
+        except Exception as exc:
+            cause = describe_error(exc)
+            if response is not None:
+                cause = f"{cause} {describe_response(response, self._secrets())}".strip()
+            # 400: X rejected the refresh token. 200: X already rotated it. Neither can be retried.
+            rejected = response is not None and response.status_code in (200, 400)
+            log.error(
+                "x_token_refresh_failed action=%s %s %s",
+                "reauthorize" if rejected else "retry_on_next_request",
+                cause,
+                self._token_details(),
+            )
+            if rejected:
+                self._lock(cause)
+            raise
+        self.tokens = tokens
+        log.info("x_token_refresh_completed %s", self._token_details())
+
+    def _lock(self, cause: str) -> None:
+        self.tokens = {**self.tokens, "refresh_pending": True, "refresh_error": cause}
+        try:
+            self._save_tokens(self.tokens)
+        except OSError as exc:
+            log.error("x_token_lock_not_saved %s", describe_error(exc))
+
+    def _request_refresh(self) -> requests.Response:
         pending = {**self.tokens, "refresh_pending": True}
         self._save_tokens(pending)
         self.tokens = pending
@@ -152,15 +214,11 @@ class XClient:
             auth = (quote(self.client_id, safe=""), quote(self.client_secret, safe=""))
         else:
             data["client_id"] = self.client_id
-        response = self.session.post(
+        # A connection left idle for hours may be silently dead; don't risk a single-use token on it.
+        self.session.close()
+        return self.session.post(
             self.base + "/2/oauth2/token", data=data, auth=auth, timeout=30, allow_redirects=False
         )
-        response.raise_for_status()
-        if response.status_code != 200:
-            raise ValueError("X token endpoint returned an unexpected status")
-        tokens = oauth_tokens(response.json(), self.client_id, self.tokens["refresh_token"])
-        self._save_tokens(tokens)
-        self.tokens = tokens
 
     def _request(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         try:
@@ -171,12 +229,19 @@ class XClient:
 
     def _send(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
         if self.token_path.exists():
+            previous = self.tokens["refresh_token"]
             self._reload_tokens()
+            if self.tokens["refresh_token"] != previous:
+                # Written by the authorization helper or by another instance sharing the volume.
+                log.info("x_tokens_changed_on_disk %s", self._token_details())
+        self._check_locked()
+        reason = None
         if self.tokens["refresh_pending"]:
-            raise RuntimeError(
-                "X token refresh needs manual recovery; reauthorize and replace the token file"
-            )
-        if time.time() >= self.tokens["expires_at"] - 60:
+            reason = "unfinished_refresh"
+        elif time.time() >= self.tokens["expires_at"] - 60:
+            reason = "access_token_expiring"
+        if reason:
+            log.info("x_token_refresh_needed reason=%s", reason)
             self._refresh()
         response = self.session.request(
             method,
@@ -188,6 +253,11 @@ class XClient:
         )
         # Only replay after an explicit authentication rejection, never after a timeout.
         if response.status_code == 401:
+            log.warning(
+                "x_token_refresh_needed reason=unauthorized endpoint=%s %s",
+                path,
+                describe_response(response, self._secrets()),
+            )
             self._refresh()
             response = self.session.request(
                 method,
@@ -196,6 +266,14 @@ class XClient:
                 headers={"Authorization": f"Bearer {self.tokens['access_token']}"},
                 allow_redirects=False,
                 **kwargs,
+            )
+        if not 200 <= response.status_code < 300:
+            log.error(
+                "x_api_request_failed method=%s endpoint=%s http_status=%s %s",
+                method,
+                path,
+                response.status_code,
+                describe_response(response, self._secrets()),
             )
         response.raise_for_status()
         if not 200 <= response.status_code < 300:
@@ -236,6 +314,10 @@ class XClient:
             if state == "succeeded":
                 break
             if state == "failed":
+                log.error(
+                    "x_media_processing_failed x_error=%s",
+                    quote_redacted(info.get("error"), self._secrets()),
+                )
                 raise RuntimeError(f"X media processing failed: {info.get('error')}")
             if state not in ("pending", "in_progress") or time.monotonic() >= deadline:
                 raise RuntimeError(f"Unexpected or timed-out X media processing state: {state}")

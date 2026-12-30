@@ -273,7 +273,7 @@ def test_status_reports_failing_posting_until_a_post_succeeds(tmp_path, report, 
             "replies": {},
         }
 
-        client.tokens["refresh_pending"] = True
+        client.tokens.update(refresh_pending=True, refresh_error="http_status=400")
         with pytest.raises(RuntimeError):
             client.upload(b"GIF")
         failing = requests.get(url, timeout=5)
@@ -714,11 +714,14 @@ def test_oauth_refresh_persists_rotation_and_uses_bearer(tmp_path, monkeypatch, 
         assert kwargs["headers"]["Authorization"] == "Bearer rotated-access"
         return x_response(201, {"data": {"id": "post"}})
 
+    closed_before_refresh = []
+    monkeypatch.setattr(client.session, "close", lambda: closed_before_refresh.append(not calls))
     monkeypatch.setattr(client.session, "post", refresh)
     monkeypatch.setattr(client.session, "request", request)
     assert client.post("text", "media") == "post"
     assert client.reply("https://yure.fyi/20261226164428", "post") == "post"
     assert len(calls) == 1
+    assert closed_before_refresh == [True]
     restored = XClient("client", secret, "stale-access", "stale-refresh", path)
     assert restored.tokens["refresh_token"] == "rotated-refresh"
     assert restored.tokens["expires_at"] == 8200
@@ -806,40 +809,90 @@ def test_oauth_timeout_does_not_replay_post(tmp_path, monkeypatch):
     assert len(calls) == 1
 
 
-def test_oauth_failed_refresh_requires_reauthorization_even_after_restart(tmp_path, monkeypatch):
+def token_body():
+    return {
+        "access_token": "new-access",
+        "refresh_token": "new-refresh",
+        "token_type": "bearer",
+        "expires_in": 7200,
+    }
+
+
+def test_oauth_rejected_refresh_stays_locked_with_its_cause_after_restart(
+    tmp_path, monkeypatch, caplog
+):
     path = tmp_path / "x_tokens.json"
-    client = XClient("client", "", "access", "refresh", path)
+    client = XClient("client", "secret-value", "access-value", "refresh-value", path)
     calls = []
 
     def refresh(*args, **kwargs):
         calls.append(True)
-        raise requests.Timeout("response lost")
+        return x_response(
+            400,
+            {
+                "error": "invalid_request",
+                "error_description": "bad token refresh-value secret-value access-value",
+                "unlisted": "private",
+            },
+        )
 
     monkeypatch.setattr(client.session, "post", refresh)
-    with pytest.raises(requests.Timeout):
-        client._refresh()
-    with pytest.raises(RuntimeError, match="manual recovery"):
-        client._refresh()
+    with pytest.raises(requests.HTTPError):
+        client.post("text", "media")
     with pytest.raises(RuntimeError, match="manual recovery"):
         client.post("text", "media")
-    with pytest.raises(RuntimeError, match="interrupted"):
-        XClient("client", "", "access", "refresh", path)
     assert len(calls) == 1
+    assert "action=reauthorize" in caplog.text
+    assert 'x_error="invalid_request"' in caplog.text
+
+    caplog.clear()
+    restarted = XClient("client", "secret-value", "", "", path)
+    assert restarted.last_error == "stage=startup reason=x_reauthorization_required"
+    assert "x_token_locked action=reauthorize cause=[error_type=HTTPError" in caplog.text
+    assert "http_status=400" in caplog.text
+    for private in ("secret-value", "access-value", "refresh-value", "private"):
+        assert private not in caplog.text
 
 
-def test_token_refresh_failure_is_logged_without_credentials(tmp_path, monkeypatch, caplog):
-    caplog.set_level(logging.INFO, logger="shaking_poster")
-    client = XClient("client", "secret-value", "access", "refresh", tmp_path / "x_tokens.json")
+@pytest.mark.parametrize("failure", [None, 401, 429, 503])
+def test_oauth_transient_refresh_failure_is_retried(tmp_path, monkeypatch, caplog, failure):
+    path = tmp_path / "x_tokens.json"
+    client = XClient("client", "", "access", "refresh", path)
 
     def fail(*args, **kwargs):
-        raise requests.Timeout("secret-value")
+        if failure is None:
+            raise requests.ConnectionError("unreachable")
+        return x_response(failure, {})
 
     monkeypatch.setattr(client.session, "post", fail)
-    with pytest.raises(requests.Timeout):
-        client._refresh()
-    assert "x_token_refresh_started" in caplog.text
-    assert "x_token_refresh_failed action=check_refresh_state error_type=Timeout" in caplog.text
-    assert "secret-value" not in caplog.text
+    with pytest.raises(requests.RequestException):
+        client.post("text", "media")
+    assert "action=retry_on_next_request" in caplog.text
+
+    restarted = XClient("client", "", "", "", path)
+    monkeypatch.setattr(restarted.session, "post", lambda *a, **k: x_response(200, token_body()))
+    monkeypatch.setattr(
+        restarted.session, "request", lambda *a, **k: x_response(201, {"data": {"id": "1"}})
+    )
+    assert restarted.post("text", "media") == "1"
+    assert restarted.tokens["refresh_token"] == "new-refresh"
+    assert restarted.tokens["refresh_pending"] is False
+
+
+def test_x_api_error_details_are_logged(tmp_path, monkeypatch, caplog):
+    client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
+    client.tokens["expires_at"] = 10**12
+    monkeypatch.setattr(
+        client.session,
+        "request",
+        lambda *a, **k: x_response(403, {"title": "Forbidden", "detail": "Not\npermitted"}),
+    )
+    with pytest.raises(requests.HTTPError):
+        client.post("text", "media")
+    assert (
+        "x_api_request_failed method=POST endpoint=/2/tweets http_status=403 "
+        'x_title="Forbidden" x_detail="Not permitted"'
+    ) in caplog.text
 
 
 def test_oauth_missing_media_scope_blocks_requests(tmp_path, monkeypatch):
@@ -891,8 +944,8 @@ def test_oauth_rotation_save_failure_prevents_reusing_consumed_refresh_token(tmp
         client._refresh()
     with pytest.raises(RuntimeError, match="manual recovery"):
         client._refresh()
-    with pytest.raises(RuntimeError, match="interrupted"):
-        XClient("client", "", "access", "refresh", path)
+    with pytest.raises(RuntimeError, match="manual recovery"):
+        XClient("client", "", "access", "refresh", path)._refresh()
 
 
 def test_capture_real_animated_page(tmp_path, report, snapshot):
