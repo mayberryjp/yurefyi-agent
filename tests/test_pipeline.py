@@ -729,6 +729,41 @@ def test_oauth_refresh_persists_rotation_and_uses_bearer(tmp_path, monkeypatch, 
         assert path.stat().st_mode & 0o777 == 0o600
 
 
+def test_running_client_reloads_tokens_replaced_by_authorization_helper(tmp_path, monkeypatch):
+    path = tmp_path / "x_tokens.json"
+    path.write_text(
+        json.dumps(
+            {
+                "client_id": "client",
+                "access_token": "old-access",
+                "refresh_token": "old-refresh",
+                "expires_at": 10000,
+                "refresh_pending": False,
+            }
+        ),
+        encoding="utf-8",
+    )
+    client = XClient("client", "", "", "", path)
+
+    replacement = {
+        "client_id": "client",
+        "access_token": "reauthorized-access",
+        "refresh_token": "reauthorized-refresh",
+        "expires_at": 8200,
+        "refresh_pending": False,
+    }
+    path.write_text(json.dumps(replacement), encoding="utf-8")
+    monkeypatch.setattr("shaking_poster.x_api.time.time", lambda: 1000)
+
+    def request(method, url, **kwargs):
+        assert kwargs["headers"]["Authorization"] == "Bearer reauthorized-access"
+        return x_response(201, {"data": {"id": "post"}})
+
+    monkeypatch.setattr(client.session, "request", request)
+    assert client.post("text", "media") == "post"
+    assert client.tokens["access_token"] == "reauthorized-access"
+
+
 def test_oauth_explicit_401_refreshes_once_without_repeating_other_errors(tmp_path, monkeypatch):
     client = XClient("client", "", "access", "refresh", tmp_path / "x_tokens.json")
     client.tokens["expires_at"] = 10000

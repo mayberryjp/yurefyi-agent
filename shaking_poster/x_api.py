@@ -100,27 +100,31 @@ class XClient:
             "refresh_pending": False,
         }
         if self.token_path.exists():
-            self.tokens = json.loads(self.token_path.read_text(encoding="utf-8"))
-            if (
-                not isinstance(self.tokens, dict)
-                or self.tokens.get("client_id") != client_id
-                or not isinstance(self.tokens.get("access_token"), str)
-                or not self.tokens["access_token"]
-                or not isinstance(self.tokens.get("refresh_token"), str)
-                or not self.tokens["refresh_token"]
-                or type(self.tokens.get("expires_at")) not in (int, float)
-                or not math.isfinite(self.tokens["expires_at"])
-                or type(self.tokens.get("refresh_pending")) is not bool
-            ):
-                raise ValueError(
-                    "Invalid X token file or client ID mismatch; reauthorize and replace the token file"
-                )
+            self._reload_tokens()
         elif not access_token or not refresh_token:
             raise ValueError("Authorize first or supply X_ACCESS_TOKEN and X_REFRESH_TOKEN")
         if self.tokens["refresh_pending"]:
             raise RuntimeError(
                 "X token refresh was interrupted; reauthorize and replace the token file"
             )
+
+    def _reload_tokens(self) -> None:
+        tokens = json.loads(self.token_path.read_text(encoding="utf-8"))
+        if (
+            not isinstance(tokens, dict)
+            or tokens.get("client_id") != self.client_id
+            or not isinstance(tokens.get("access_token"), str)
+            or not tokens["access_token"]
+            or not isinstance(tokens.get("refresh_token"), str)
+            or not tokens["refresh_token"]
+            or type(tokens.get("expires_at")) not in (int, float)
+            or not math.isfinite(tokens["expires_at"])
+            or type(tokens.get("refresh_pending")) is not bool
+        ):
+            raise ValueError(
+                "Invalid X token file or client ID mismatch; reauthorize and replace the token file"
+            )
+        self.tokens = tokens
 
     def _save_tokens(self, tokens: dict[str, Any]) -> None:
         save_tokens(self.token_path, tokens)
@@ -166,6 +170,8 @@ class XClient:
             raise
 
     def _send(self, method: str, path: str, **kwargs: Any) -> dict[str, Any]:
+        if self.token_path.exists():
+            self._reload_tokens()
         if self.tokens["refresh_pending"]:
             raise RuntimeError(
                 "X token refresh needs manual recovery; reauthorize and replace the token file"
